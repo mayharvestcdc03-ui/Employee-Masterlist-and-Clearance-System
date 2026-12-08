@@ -14,15 +14,16 @@
 
   const STORAGE_KEY = 'ems_v2';
   const RENDER_SYNC_ENDPOINT = '/api/sync';
-  const SUPABASE_URL = 'https://svquyjpguhrmhzbgynsw.supabase.co';
-  const SUPABASE_KEY = 'sb_publishable_J6udCVSr_aA2_LYp5QcSGQ_hMFu_wMA';
+  const SUPABASE_URL = 'https://lcysyhklmwqgvnmxvfnn.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_ZH4P5PJw2bIt4ilD5uup6w_S6WBMjmM';
   const SUPABASE_ROOM = 'employee_masterlist';
-  const SYNC_INTERVAL_MS = 20000;
+  const SYNC_INTERVAL_MS = 60000;
   const DEBOUNCE_MS = 600;
 
   let supabaseClient = null;
   let isSyncing = false;
   let syncTimeout = null;
+  let lastServerUpdatedAt = '';
 
   // Initialize Supabase Client
   
@@ -38,7 +39,7 @@
             filter: `room=eq.${SUPABASE_ROOM}`
           }, payload => {
             console.log('[MHC] Instant cloud sync event received from Supabase!');
-            pullDataFromClouds();
+            pullDataFromClouds(true);
           })
           .subscribe();
       } catch (e) {
@@ -92,7 +93,10 @@
             data: data,
             updated_at: data.lastUpdated
           });
-          if (!error) supaOk = true;
+          if (!error) {
+            supaOk = true;
+            lastServerUpdatedAt = data.lastUpdated;
+          }
         } catch (supaErr) {
           console.warn('[MHC] Supabase push error:', supaErr);
         }
@@ -124,7 +128,7 @@
     }
   }
 
-  async function pullDataFromClouds() {
+  async function pullDataFromClouds(forceFull) {
     if (isSyncing) return;
     try {
       const localRaw = localStorage.getItem(STORAGE_KEY);
@@ -136,22 +140,37 @@
       let latestTime = localTime;
       let sourceName = '';
 
-      // 1. Try Supabase Cloud Database (Fast edge query)
+      // 1. Try Supabase Cloud Database (check ~50-byte updated_at before downloading full JSON)
       if (supabaseClient) {
         try {
+          if (!forceFull && lastServerUpdatedAt) {
+            const { data: metaRows, error: metaErr } = await supabaseClient
+              .from('party_sync')
+              .select('updated_at')
+              .eq('room', SUPABASE_ROOM)
+              .limit(1);
+            if (!metaErr && metaRows && metaRows.length && metaRows[0].updated_at === lastServerUpdatedAt) {
+              setCloudStatus(true, 'Cloud Synced');
+              return;
+            }
+          }
+
           const { data: rows, error } = await supabaseClient
             .from('party_sync')
             .select('data, updated_at')
             .eq('room', SUPABASE_ROOM)
             .limit(1);
 
-          if (!error && rows && rows.length && rows[0].data && rows[0].data.emp) {
-            const incoming = rows[0].data;
-            const incTime = new Date(rows[0].updated_at || incoming.lastUpdated || 0).getTime();
-            if (incTime > latestTime) {
-              latestTime = incTime;
-              latestData = incoming;
-              sourceName = 'Supabase Cloud';
+          if (!error && rows && rows.length) {
+            if (rows[0].updated_at) lastServerUpdatedAt = rows[0].updated_at;
+            if (rows[0].data && rows[0].data.emp) {
+              const incoming = rows[0].data;
+              const incTime = new Date(rows[0].updated_at || incoming.lastUpdated || 0).getTime();
+              if (incTime > latestTime) {
+                latestTime = incTime;
+                latestData = incoming;
+                sourceName = 'Supabase Cloud';
+              }
             }
           }
         } catch (_) {}
@@ -232,12 +251,17 @@
 
   // Expose global reload hook
   window.mhcSyncNow = pushDataToClouds;
-  window.mhcPullNow = pullDataFromClouds;
+  window.mhcPullNow = function () { return pullDataFromClouds(true); };
 
   // Startup
   initSupabase();
   setupRealtimeListener();
-  setTimeout(pullDataFromClouds, 800);
-  setInterval(pullDataFromClouds, SYNC_INTERVAL_MS);
+  setTimeout(function () { pullDataFromClouds(true); }, 800);
+  setInterval(function () {
+    if (!document.hidden) pullDataFromClouds(false);
+  }, SYNC_INTERVAL_MS);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) pullDataFromClouds(false);
+  });
 
 })();
